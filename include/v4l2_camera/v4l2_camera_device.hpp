@@ -38,8 +38,17 @@ class V4l2CameraDevice
 {
 public:
   explicit V4l2CameraDevice(std::string device, bool use_v4l2_buffer_timestamps, rclcpp::Duration timestamp_offset_duration);
+  ~V4l2CameraDevice();
+
+  // The device owns a file descriptor and memory mappings, so it cannot be copied
+  V4l2CameraDevice(const V4l2CameraDevice &) = delete;
+  V4l2CameraDevice & operator=(const V4l2CameraDevice &) = delete;
 
   bool open();
+
+  /// Stops the stream if it is running and releases the device; repeated calls have no effect
+  bool close();
+
   bool start();
   bool stop();
 
@@ -109,7 +118,10 @@ private:
   };
 
   std::string device_;
-  int fd_;
+
+  /// File descriptor of the device, or -1 while the device is not open
+  int fd_{-1};
+
   bool use_v4l2_buffer_timestamps_;
   rclcpp::Duration timestamp_offset_;
   uint64_t tsc_offset_;

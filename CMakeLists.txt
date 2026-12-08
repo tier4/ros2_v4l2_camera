@@ -94,6 +94,47 @@ if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   set(ament_cmake_copyright_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
+
+  find_package(ament_cmake_gtest REQUIRED)
+  find_package(Threads REQUIRED)
+
+  # Fake V4L2 device for the tests below. --wrap applies to the executable that links this
+  # library, which is why the tests compile the sources of the package instead of linking
+  # v4l2_camera.
+  add_library(fake_v4l2 STATIC test/fake_v4l2.cpp)
+  target_include_directories(fake_v4l2 PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/test>")
+  target_link_libraries(fake_v4l2 PUBLIC Threads::Threads)
+  target_link_options(fake_v4l2 PUBLIC
+    "-Wl,--wrap=open" "-Wl,--wrap=__open_2" "-Wl,--wrap=close" "-Wl,--wrap=ioctl"
+    "-Wl,--wrap=mmap" "-Wl,--wrap=munmap")
+
+  foreach(test IN ITEMS test_v4l2_camera_device test_v4l2_camera_device_close)
+    ament_add_gtest(${test}
+      test/${test}.cpp
+      src/v4l2_camera_device.cpp)
+    target_include_directories(${test} PRIVATE
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+    target_link_libraries(${test} fake_v4l2)
+    ament_target_dependencies(${test}
+      "rclcpp"
+      "sensor_msgs")
+  endforeach()
+
+  ament_add_gtest(test_v4l2_camera
+    test/test_v4l2_camera.cpp
+    src/v4l2_camera.cpp
+    src/v4l2_camera_device.cpp)
+  target_include_directories(test_v4l2_camera PRIVATE
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+  target_link_libraries(test_v4l2_camera fake_v4l2)
+  ament_target_dependencies(test_v4l2_camera
+    "rclcpp"
+    "rclcpp_components"
+    "sensor_msgs"
+    "image_transport"
+    "camera_info_manager"
+    "diagnostic_updater")
 endif()
 
 ament_export_include_directories(
