@@ -416,6 +416,8 @@ V4L2Camera::~V4L2Camera()
   if (capture_thread_.joinable()) {
     capture_thread_.join();
   }
+  // The capture thread has stopped using the device
+  camera_->close();
 }
 
 void V4L2Camera::createParameters()

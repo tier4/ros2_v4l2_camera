@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <vector>
 #include <map>
@@ -46,8 +47,17 @@ V4l2CameraDevice::V4l2CameraDevice(std::string device, bool use_v4l2_buffer_time
 {
 }
 
+V4l2CameraDevice::~V4l2CameraDevice()
+{
+  close();
+}
+
 bool V4l2CameraDevice::open()
 {
+  if (fd_ >= 0) {
+    close();
+  }
+
   // Check if TSC offset applies
   setTSCOffset();
   
@@ -61,7 +71,17 @@ bool V4l2CameraDevice::open()
   }
 
   // List capabilities
-  ioctl(fd_, VIDIOC_QUERYCAP, &capabilities_);
+  if (-1 == ioctl(fd_, VIDIOC_QUERYCAP, &capabilities_)) {
+    auto error = errno;
+    RCLCPP_ERROR(
+      rclcpp::get_logger("v4l2_camera"),
+      "Failed querying capabilities of %s: %s (%s)", device_.c_str(), strerror(error),
+      std::to_string(error).c_str());
+    // Nothing has been requested from the device yet
+    ::close(fd_);
+    fd_ = -1;
+    return false;
+  }
 
   auto canRead = capabilities_.capabilities & V4L2_CAP_READWRITE;
   auto canStream = capabilities_.capabilities & V4L2_CAP_STREAMING;
@@ -92,7 +112,16 @@ bool V4l2CameraDevice::open()
   // Get current data (pixel) format
   auto formatReq = v4l2_format{};
   formatReq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-  ioctl(fd_, VIDIOC_G_FMT, &formatReq);
+  if (-1 == ioctl(fd_, VIDIOC_G_FMT, &formatReq)) {
+    auto error = errno;
+    RCLCPP_ERROR(
+      rclcpp::get_logger("v4l2_camera"),
+      "Failed querying the pixel format of %s: %s (%s)", device_.c_str(), strerror(error),
+      std::to_string(error).c_str());
+    ::close(fd_);
+    fd_ = -1;
+    return false;
+  }
   cur_data_format_ = PixelFormat{formatReq.fmt.pix};
 
   RCLCPP_INFO(
@@ -151,10 +180,38 @@ bool V4l2CameraDevice::open()
   return true;
 }
 
+bool V4l2CameraDevice::close()
+{
+  if (fd_ < 0) {
+    return true;
+  }
+
+  bool succeeded = stop();
+
+  int fd = fd_;
+  fd_ = -1;
+  if (::close(fd) < 0) {
+    auto msg = std::ostringstream{};
+    msg << "Failed closing device " << device_ << ": " << strerror(errno) << " (" << errno << ")";
+    RCLCPP_ERROR(rclcpp::get_logger("v4l2_camera"), "%s", msg.str().c_str());
+    return false;
+  }
+  return succeeded;
+}
+
 bool V4l2CameraDevice::start()
 {
+  if (fd_ < 0) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("v4l2_camera"),
+      "Cannot start %s: the device is not open", device_.c_str());
+    return false;
+  }
+
   RCLCPP_INFO(rclcpp::get_logger("v4l2_camera"), "Starting camera");
+  // On failure the buffers obtained so far are given back
   if (!initMemoryMapping()) {
+    stop();
     return false;
   }
 
@@ -170,6 +227,7 @@ bool V4l2CameraDevice::start()
         rclcpp::get_logger("v4l2_camera"),
         "Buffer failure on capture start: %s (%s)", strerror(errno),
         std::to_string(errno).c_str());
+      stop();
       return false;
     }
   }
@@ -181,6 +239,7 @@ bool V4l2CameraDevice::start()
       rclcpp::get_logger("v4l2_camera"),
       "Failed stream start: %s (%s)", strerror(errno),
       std::to_string(errno).c_str());
+    stop();
     return false;
   }
   return true;
@@ -188,19 +247,34 @@ bool V4l2CameraDevice::start()
 
 bool V4l2CameraDevice::stop()
 {
+  if (fd_ < 0) {
+    return true;
+  }
+
   RCLCPP_INFO(rclcpp::get_logger("v4l2_camera"), "Stopping camera");
-  // Stop stream
+
+  bool succeeded = true;
+
+  // Stop stream. The buffers are released even if this fails; otherwise they would stay mapped
+  // until the process exits, for example when the device disappeared.
   unsigned type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   if (-1 == ioctl(fd_, VIDIOC_STREAMOFF, &type)) {
     RCLCPP_ERROR(
       rclcpp::get_logger("v4l2_camera"),
-      "Failed stream stop");
-    return false;
+      "Failed stream stop: %s (%s)", strerror(errno),
+      std::to_string(errno).c_str());
+    succeeded = false;
   }
 
   // De-initialize buffers
   for (auto const & buffer : buffers_) {
-    munmap(buffer.start, buffer.length);
+    if (-1 == munmap(buffer.start, buffer.length)) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger("v4l2_camera"),
+        "Failed unmapping device memory: %s (%s)", strerror(errno),
+        std::to_string(errno).c_str());
+      succeeded = false;
+    }
   }
 
   buffers_.clear();
@@ -211,9 +285,15 @@ bool V4l2CameraDevice::stop()
   req.count = 0;
   req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   req.memory = V4L2_MEMORY_MMAP;
-  ioctl(fd_, VIDIOC_REQBUFS, &req);
+  if (-1 == ioctl(fd_, VIDIOC_REQBUFS, &req)) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("v4l2_camera"),
+      "Failed releasing buffers: %s (%s)", strerror(errno),
+      std::to_string(errno).c_str());
+    succeeded = false;
+  }
 
-  return true;
+  return succeeded;
 }
 
 std::string V4l2CameraDevice::getCameraName()
@@ -706,15 +786,19 @@ bool V4l2CameraDevice::initMemoryMapping()
   req.count = 4;
   req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   req.memory = V4L2_MEMORY_MMAP;
-  ioctl(fd_, VIDIOC_REQBUFS, &req);
+  if (-1 == ioctl(fd_, VIDIOC_REQBUFS, &req)) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("v4l2_camera"),
+      "Failed requesting buffers: %s (%s)", strerror(errno),
+      std::to_string(errno).c_str());
+    return false;
+  }
 
   // Didn't get more than 1 buffer
   if (req.count < 2) {
     RCLCPP_ERROR(rclcpp::get_logger("v4l2_camera"), "Insufficient buffer memory");
     return false;
   }
-
-  buffers_ = std::vector<Buffer>(req.count);
 
   for (auto i = 0u; i < req.count; ++i) {
     auto buf = v4l2_buffer{};
@@ -723,11 +807,15 @@ bool V4l2CameraDevice::initMemoryMapping()
     buf.memory = V4L2_MEMORY_MMAP;
     buf.index = i;
 
-    ioctl(fd_, VIDIOC_QUERYBUF, &buf);
+    if (-1 == ioctl(fd_, VIDIOC_QUERYBUF, &buf)) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger("v4l2_camera"),
+        "Failed querying buffer %u: %s (%s)", i, strerror(errno),
+        std::to_string(errno).c_str());
+      return false;
+    }
 
-    buffers_[i].index = buf.index;
-    buffers_[i].length = buf.length;
-    buffers_[i].start =
+    auto start =
       static_cast<unsigned char *>(
       mmap(
         NULL /* start anywhere */,
@@ -736,10 +824,13 @@ bool V4l2CameraDevice::initMemoryMapping()
         MAP_SHARED /* recommended */,
         fd_, buf.m.offset));
 
-    if (MAP_FAILED == buffers_[i].start) {
+    if (MAP_FAILED == start) {
       RCLCPP_ERROR(rclcpp::get_logger("v4l2_camera"), "Failed mapping device memory");
       return false;
     }
+
+    // Only mapped buffers are recorded, so that stop() unmaps exactly those
+    buffers_.push_back(Buffer{buf.index, start, buf.length});
   }
 
   return true;
