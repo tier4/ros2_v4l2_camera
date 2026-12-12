@@ -73,6 +73,9 @@ def launch_setup(context, *args, **kwargs):
                     "publish_rate": LaunchConfiguration("publish_rate"),
                     "use_v4l2_buffer_timestamps": LaunchConfiguration("use_v4l2_buffer_timestamps"),
                     "use_image_transport": LaunchConfiguration("use_image_transport"),
+                    # Only used when fast_pipeline is true (set it in the param file):
+                    # resized outputs are published as <namespace>/<camera_name>/<name>/image_raw
+                    "topic_prefix": [LaunchConfiguration("camera_name"), "/"],
                 },
             ],
             extra_arguments=[{"use_intra_process_comms": LaunchConfiguration("use_intra_process")}],

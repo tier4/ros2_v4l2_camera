@@ -14,6 +14,7 @@
 
 #include "v4l2_camera/v4l2_camera.hpp"
 
+#include <opencv2/imgproc.hpp>
 #include <rclcpp/qos.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 
@@ -62,10 +63,24 @@ V4L2Camera::V4L2Camera(rclcpp::NodeOptions const & options)
     publish_next_frame_ = true;
   }
   const auto qos = use_sensor_data_qos ? rclcpp::SensorDataQoS() : rclcpp::QoS(10);
+  output_qos_ = qos;
 
   use_image_transport_ = declare_parameter("use_image_transport", true);
 
-  if (use_image_transport_) {
+  auto fast_pipeline_descriptor = rcl_interfaces::msg::ParameterDescriptor{};
+  fast_pipeline_descriptor.description =
+    "Use the low-latency / low-CPU capture pipeline (zero-copy capture, newest-frame-only, "
+    "in-process JPEG and resized outputs). false keeps the original behaviour.";
+  fast_pipeline_descriptor.read_only = true;
+  fast_pipeline_ = declare_parameter("fast_pipeline", false, fast_pipeline_descriptor);
+
+  if (fast_pipeline_) {
+    // The fast pipeline publishes raw, camera_info and image_raw/compressed itself
+    // (same topic names and message format as image_transport's raw + compressed plugins).
+    use_image_transport_ = false;
+    image_pub_ = create_publisher<sensor_msgs::msg::Image>("image_raw", qos);
+    info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>("camera_info", qos);
+  } else if (use_image_transport_) {
     camera_transport_pub_ = image_transport::create_camera_publisher(this, "image_raw",
                                                                     qos.get_rmw_qos_profile());
   } else {
@@ -90,6 +105,12 @@ V4L2Camera::V4L2Camera(rclcpp::NodeOptions const & options)
 
   camera_ = std::make_shared<V4l2CameraDevice>(device, use_v4l2_buffer_timestamps, timestamp_offset_duration);
 
+  auto buffer_count_descriptor = rcl_interfaces::msg::ParameterDescriptor{};
+  buffer_count_descriptor.description = "Number of V4L2 capture buffers to request";
+  buffer_count_descriptor.read_only = true;
+  camera_->setBufferCount(
+    static_cast<unsigned>(declare_parameter<int64_t>("v4l2_buffer_count", 4, buffer_count_descriptor)));
+
   if (!camera_->open()) {
     return;
   }
@@ -100,8 +121,18 @@ V4L2Camera::V4L2Camera(rclcpp::NodeOptions const & options)
   dst_dev_ = std::allocate_shared<GPUMemoryManager>(allocator_);
 #endif
 
+  // Fast pipeline parameters are read-only and must be declared before createParameters()
+  // registers the set-parameters callback, which rejects names it does not handle.
+  if (fast_pipeline_) {
+    declareFastPipelineParameters();
+  }
+
   // Read parameters and set up callback
   createParameters();
+
+  if (fast_pipeline_) {
+    setupFastPipeline();
+  }
 
   // Start the camera
   if (!camera_->start()) {
@@ -111,49 +142,244 @@ V4L2Camera::V4L2Camera(rclcpp::NodeOptions const & options)
   // Start capture thread
   capture_thread_ = std::thread{
     [this]() -> void {
-      while (rclcpp::ok() && !canceled_.load()) {
-        RCLCPP_DEBUG(get_logger(), "Capture...");
-        auto img = camera_->capture();
-        if (img == nullptr) {
-          // Failed capturing image, assume it is temporarily and continue a bit later
-          std::this_thread::sleep_for(std::chrono::milliseconds(10));
-          continue;
-        }
-        if(publish_next_frame_ == false){
-          continue;
-        }
-
-        auto stamp = img->header.stamp;
-        if (img->encoding != output_encoding_) {
-#ifdef ENABLE_CUDA
-          img = convertOnGpu(*img);
-#else
-          img = convert(*img);
-#endif
-        }
-        img->header.stamp = stamp;
-        img->header.frame_id = camera_frame_id_;
-
-        auto ci = std::make_unique<sensor_msgs::msg::CameraInfo>(cinfo_->getCameraInfo());
-        if (!checkCameraInfo(*img, *ci)) {
-          *ci = sensor_msgs::msg::CameraInfo{};
-          ci->height = img->height;
-          ci->width = img->width;
-        }
-
-        ci->header.stamp = stamp;
-        ci->header.frame_id = camera_frame_id_;
-        publish_next_frame_ = publish_rate_ < 0;
-
-        if (use_image_transport_) {
-          camera_transport_pub_.publish(*img, *ci);
-        } else {
-          image_pub_->publish(std::move(img));
-          info_pub_->publish(std::move(ci));
-        }
+      if (fast_pipeline_) {
+        fastCaptureLoop();
+      } else {
+        legacyCaptureLoop();
       }
     }
   };
+}
+
+void V4L2Camera::declareFastPipelineParameters()
+{
+  using rcl_interfaces::msg::ParameterDescriptor;
+  auto ro = [](std::string const & description) {
+      auto d = ParameterDescriptor{};
+      d.description = description;
+      d.read_only = true;
+      return d;
+    };
+
+  drop_stale_frames_ = declare_parameter(
+    "drop_stale_frames", true,
+    ro("Process only the newest captured frame; older queued frames are skipped"));
+  topic_prefix_ = declare_parameter(
+    "topic_prefix", std::string{},
+    ro("Prefix for resized output topics, e.g. 'camera0/'"));
+  declare_parameter("publish_raw", true, ro("Publish the full-resolution raw image"));
+  declare_parameter(
+    "color_conversion", std::string{"legacy"},
+    ro("'legacy' (bit-exact with the original driver) or 'bt601' (OpenCV)"));
+  declare_parameter("publish_jpeg", true, ro("Publish image_raw/compressed (JPEG)"));
+  declare_parameter("jpeg_quality", 95, ro("JPEG quality 1-100"));
+  declare_parameter(
+    "jpeg_source", std::string{"rgb"},
+    ro("'rgb': encode the converted image (legacy colours); "
+    "'yuv': encode the camera YUV directly (fastest)"));
+  declare_parameter("jpeg_subsampling", std::string{"420"}, ro("'420' or '422'"));
+  auto names = declare_parameter(
+    "resized_outputs", std::vector<std::string>{},
+    ro("Names of additional resized raw outputs; each is configured under resized.<name>.*"));
+  for (auto const & n : names) {
+    auto p = "resized." + n + ".";
+    declare_parameter(p + "width", 640, ro("Output width"));
+    declare_parameter(p + "height", 360, ro("Output height"));
+    declare_parameter(p + "encoding", std::string{"rgb8"}, ro("rgb8 | bgr8 | mono8"));
+    declare_parameter(
+      p + "interpolation", std::string{"linear"},
+      ro("linear | area | nearest | cubic. Must match the DNN's training preprocessing"));
+    declare_parameter(
+      p + "crop", std::vector<int64_t>{0, 0, 0, 0},
+      ro("Region {x, y, w, h} of the full image to resize; w or h = 0: full image"));
+    declare_parameter(p + "topic", n + "/image_raw", ro("Image topic (after topic_prefix)"));
+    declare_parameter(
+      p + "camera_info_topic", n + "/camera_info", ro("Camera info topic (after topic_prefix)"));
+  }
+
+}
+
+void V4L2Camera::setupFastPipeline()
+{
+  auto config = makePipelineConfig();
+  for (auto const & spec : config.resized) {
+    auto p = "resized." + spec.name + ".";
+    resized_pubs_.push_back(
+      create_publisher<sensor_msgs::msg::Image>(topic_prefix_ + spec.topic, output_qos_));
+    resized_info_pubs_.push_back(
+      create_publisher<sensor_msgs::msg::CameraInfo>(
+        topic_prefix_ + get_parameter(p + "camera_info_topic").as_string(), output_qos_));
+  }
+  if (config.publish_jpeg) {
+    jpeg_pub_ = create_publisher<sensor_msgs::msg::CompressedImage>(
+      "image_raw/compressed", output_qos_);
+  }
+  pipeline_ = std::make_unique<FramePipeline>(config);
+
+  RCLCPP_INFO(
+    get_logger(),
+    "Fast pipeline enabled: raw=%s (%s) jpeg=%s (q=%d, from %s) resized outputs=%zu, "
+    "drop_stale_frames=%s",
+    config.publish_raw ? "on" : "off", config.raw_encoding.c_str(),
+    config.publish_jpeg ? "on" : "off", config.jpeg_quality,
+    config.jpeg_source == JpegSource::YUV ? "yuv" : "rgb", config.resized.size(),
+    drop_stale_frames_ ? "true" : "false");
+}
+
+PipelineConfig V4L2Camera::makePipelineConfig()
+{
+  PipelineConfig c;
+  c.publish_raw = get_parameter("publish_raw").as_bool();
+  c.raw_encoding = output_encoding_;
+  c.color_conversion = get_parameter("color_conversion").as_string() == "bt601" ?
+    ColorConversion::BT601 : ColorConversion::LEGACY;
+  c.publish_jpeg = get_parameter("publish_jpeg").as_bool();
+  c.jpeg_quality = static_cast<int>(get_parameter("jpeg_quality").as_int());
+  c.jpeg_source = get_parameter("jpeg_source").as_string() == "yuv" ?
+    JpegSource::YUV : JpegSource::RGB;
+  c.jpeg_subsampling_422 = get_parameter("jpeg_subsampling").as_string() == "422";
+
+  // Copy: as_string_array() returns a reference into the temporary rclcpp::Parameter
+  const std::vector<std::string> names = get_parameter("resized_outputs").as_string_array();
+  for (auto const & n : names) {
+    auto p = "resized." + n + ".";
+    ResizeSpec s;
+    s.name = n;
+    s.topic = get_parameter(p + "topic").as_string();
+    s.width = static_cast<uint32_t>(get_parameter(p + "width").as_int());
+    s.height = static_cast<uint32_t>(get_parameter(p + "height").as_int());
+    s.encoding = get_parameter(p + "encoding").as_string();
+    auto interp = get_parameter(p + "interpolation").as_string();
+    s.interpolation = interp == "area" ? cv::INTER_AREA :
+      interp == "nearest" ? cv::INTER_NEAREST :
+      interp == "cubic" ? cv::INTER_CUBIC : cv::INTER_LINEAR;
+    auto crop = get_parameter(p + "crop").as_integer_array();
+    if (crop.size() == 4) {
+      s.crop_x = static_cast<int>(crop[0]);
+      s.crop_y = static_cast<int>(crop[1]);
+      s.crop_w = static_cast<int>(crop[2]);
+      s.crop_h = static_cast<int>(crop[3]);
+    }
+    c.resized.push_back(s);
+  }
+  return c;
+}
+
+void V4L2Camera::fastCaptureLoop()
+{
+  while (rclcpp::ok() && !canceled_.load()) {
+    std::unique_lock<std::mutex> lock{camera_mutex_};
+    V4l2CameraDevice::FrameView frame;
+    // Bounded wait so shutdown and parameter changes are never blocked by a stalled camera
+    if (!camera_->acquireLatest(frame, 100, drop_stale_frames_)) {
+      lock.unlock();
+      std::this_thread::yield();
+      continue;
+    }
+    if (frame.dropped > 0) {
+      frames_dropped_ += frame.dropped;
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "Processing is slower than capture: skipped %u stale frame(s) (%lu in total)",
+        frame.dropped, frames_dropped_);
+    }
+    if (!publish_next_frame_) {
+      camera_->release(frame);
+      continue;
+    }
+    publish_next_frame_ = publish_rate_ < 0;
+
+    auto const stamp = frame.stamp;
+    auto full_ci = cinfo_->getCameraInfo();
+    if (full_ci.width != frame.width || full_ci.height != frame.height) {
+      full_ci = sensor_msgs::msg::CameraInfo{};
+      full_ci.width = frame.width;
+      full_ci.height = frame.height;
+    }
+    full_ci.header.stamp = stamp;
+    full_ci.header.frame_id = camera_frame_id_;
+
+    RawFrame raw{frame.data, frame.width, frame.height, frame.step, frame.fourcc};
+    PipelineOutputs out;
+    try {
+      out = pipeline_->process(
+        raw, [&](PipelineOutputs & o) {
+          // DNN inputs first: they are the latency-critical streams
+          auto const & specs = pipeline_->config().resized;
+          for (size_t i = 0; i < o.resized.size(); ++i) {
+            auto & img = o.resized[i];
+            img->header.stamp = stamp;
+            img->header.frame_id = camera_frame_id_;
+            auto ci = std::make_unique<sensor_msgs::msg::CameraInfo>(
+              FramePipeline::scaleCameraInfo(full_ci, frame.width, frame.height, specs[i]));
+            resized_pubs_[i]->publish(std::move(img));
+            resized_info_pubs_[i]->publish(std::move(ci));
+          }
+        });
+    } catch (std::exception const & e) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "Frame processing failed: %s", e.what());
+    }
+    // Everything has been copied out of the capture buffer: give it back to the driver
+    camera_->release(frame);
+    lock.unlock();
+
+    if (out.raw) {
+      out.raw->header.stamp = stamp;
+      out.raw->header.frame_id = camera_frame_id_;
+      image_pub_->publish(std::move(out.raw));
+    }
+    if (out.jpeg && jpeg_pub_) {
+      out.jpeg->header.stamp = stamp;
+      out.jpeg->header.frame_id = camera_frame_id_;
+      jpeg_pub_->publish(std::move(out.jpeg));
+    }
+    info_pub_->publish(std::make_unique<sensor_msgs::msg::CameraInfo>(full_ci));
+  }
+}
+
+void V4L2Camera::legacyCaptureLoop()
+{
+  while (rclcpp::ok() && !canceled_.load()) {
+    RCLCPP_DEBUG(get_logger(), "Capture...");
+    auto img = camera_->capture();
+    if (img == nullptr) {
+      // Failed capturing image, assume it is temporarily and continue a bit later
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      continue;
+    }
+    if(publish_next_frame_ == false){
+      continue;
+    }
+
+    auto stamp = img->header.stamp;
+    if (img->encoding != output_encoding_) {
+#ifdef ENABLE_CUDA
+      img = convertOnGpu(*img);
+#else
+      img = convert(*img);
+#endif
+    }
+    img->header.stamp = stamp;
+    img->header.frame_id = camera_frame_id_;
+
+    auto ci = std::make_unique<sensor_msgs::msg::CameraInfo>(cinfo_->getCameraInfo());
+    if (!checkCameraInfo(*img, *ci)) {
+      *ci = sensor_msgs::msg::CameraInfo{};
+      ci->height = img->height;
+      ci->width = img->width;
+    }
+
+    ci->header.stamp = stamp;
+    ci->header.frame_id = camera_frame_id_;
+    publish_next_frame_ = publish_rate_ < 0;
+
+    if (use_image_transport_) {
+      camera_transport_pub_.publish(*img, *ci);
+    } else {
+      image_pub_->publish(std::move(img));
+      info_pub_->publish(std::move(ci));
+    }
+  }
 }
 
 V4L2Camera::~V4L2Camera()
@@ -362,18 +588,25 @@ bool V4L2Camera::handleParameter(rclcpp::Parameter const & param)
     }
   } else if (param.get_name() == "output_encoding") {
     output_encoding_ = param.as_string();
+    if (pipeline_) {
+      std::lock_guard<std::mutex> lock{camera_mutex_};
+      pipeline_ = std::make_unique<FramePipeline>(makePipelineConfig());
+    }
     return true;
   } else if (param.get_name() == "pixel_format") {
+    std::lock_guard<std::mutex> lock{camera_mutex_};
     camera_->stop();
     auto success = requestPixelFormat(param.as_string());
     camera_->start();
     return success;
   } else if (param.get_name() == "image_size") {
+    std::lock_guard<std::mutex> lock{camera_mutex_};
     camera_->stop();
     auto success = requestImageSize(param.as_integer_array());
     camera_->start();
     return success;
   } else if (param.get_name() == "time_per_frame") {
+    std::lock_guard<std::mutex> lock{camera_mutex_};
     camera_->stop();
     auto success = requestTimePerFrame(param.as_integer_array());
     camera_->start();

@@ -88,6 +88,34 @@ public:
 
   sensor_msgs::msg::Image::UniquePtr capture();
 
+  /// Zero-copy view on a dequeued V4L2 buffer. The memory stays valid until release() is called.
+  struct FrameView
+  {
+    const uint8_t * data{nullptr};
+    size_t bytes{0};
+    uint32_t width{0};
+    uint32_t height{0};
+    uint32_t step{0};
+    uint32_t fourcc{0};
+    rclcpp::Time stamp;
+    int index{-1};
+    uint32_t sequence{0};
+    /// Number of older frames that were skipped to deliver this, the newest one
+    uint32_t dropped{0};
+  };
+
+  /** Wait up to timeout_ms for a frame and dequeue it without copying.
+   *
+   * If drop_stale is true, all frames already waiting in the queue except the newest are
+   * requeued immediately, so the caller always processes the most recent image (bounded latency).
+   * Returns false on timeout or error. On success the caller must call release(frame).
+   */
+  bool acquireLatest(FrameView & frame, int timeout_ms, bool drop_stale);
+  bool release(FrameView const & frame);
+
+  /// Number of V4L2 buffers requested on start(). Takes effect on the next start().
+  void setBufferCount(unsigned count) {buffer_count_ = count < 2 ? 2 : count;}
+
 private:
   /// Image buffer
   struct Buffer
@@ -117,6 +145,9 @@ private:
   PixelFormat cur_data_format_;
 
   std::vector<Buffer> buffers_;
+  unsigned buffer_count_{4};
+
+  rclcpp::Time bufferStamp(v4l2_buffer const & buf);
 
   void getCaptureParameters();
 

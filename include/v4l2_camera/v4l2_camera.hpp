@@ -15,19 +15,23 @@
 #ifndef V4L2_CAMERA__V4L2_CAMERA_HPP_
 #define V4L2_CAMERA__V4L2_CAMERA_HPP_
 
-#include "v4l2_camera/v4l2_camera.hpp"
+#include "v4l2_camera/frame_pipeline.hpp"
 #include "v4l2_camera/v4l2_camera_device.hpp"
 
 #include <camera_info_manager/camera_info_manager.hpp>
 #include <image_transport/image_transport.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
 
 #include <ostream>
 #include <rclcpp/rclcpp.hpp>
 #include <rcl_interfaces/msg/parameter.hpp>
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <map>
+#include <thread>
 #include <vector>
 
 #include "v4l2_camera/visibility_control.h"
@@ -117,8 +121,27 @@ private:
   double publish_rate_;
   rclcpp::TimerBase::SharedPtr image_pub_timer_;
 
-  bool publish_next_frame_;
+  std::atomic<bool> publish_next_frame_;
   bool use_image_transport_;
+
+  // ---- fast pipeline (opt-in, see README "Fast pipeline") ----
+  bool fast_pipeline_{false};
+  bool drop_stale_frames_{true};
+  rclcpp::QoS output_qos_{10};
+  std::string topic_prefix_;
+  // Guards the device buffers: held while a frame is borrowed and while the camera restarts
+  std::mutex camera_mutex_;
+  std::unique_ptr<FramePipeline> pipeline_;
+  rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr jpeg_pub_;
+  std::vector<rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr> resized_pubs_;
+  std::vector<rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr> resized_info_pubs_;
+  uint64_t frames_dropped_{0};
+
+  void declareFastPipelineParameters();
+  void setupFastPipeline();
+  PipelineConfig makePipelineConfig();
+  void fastCaptureLoop();
+  void legacyCaptureLoop();
 
 #ifdef ENABLE_CUDA
   // Memory region to communicate with GPU

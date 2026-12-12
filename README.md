@@ -165,3 +165,14 @@ The parameters mean:
 * `raw` - the transport to use for output. If omitted, all available
   transports are provided.
 * `out:=image_raw/uncompressed` - remapping of the output topic.
+
+## Fast pipeline (`fast_pipeline: true`)
+
+An opt-in capture path for lower CPU and latency, aimed at TIER IV C1/C2 cameras on
+Jetson AGX Orin: newest-frame-only capture, zero-copy processing of the mmap'ed buffer,
+JPEG encoding inside the driver (libjpeg-turbo) and resized DNN inputs with scaled
+`camera_info` published directly by the driver. With `fast_pipeline: false` (the default)
+the driver behaves exactly as before.
+
+* Example configuration: [`config/v4l2_camera_fast.param.yaml`](config/v4l2_camera_fast.param.yaml)
+* Offline benchmark (no camera): `ros2 run v4l2_camera v4l2_camera_pipeline_bench 2880 1860 200 1 10`

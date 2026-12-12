@@ -1,0 +1,36 @@
+# Example: fast pipeline for a TIER IV C2 camera (2880x1860 UYVY;
+# for a C1 use image_size [1920, 1280]) feeding
+# a 2D detector (CD, 640x360) and a semantic segmentation model (CSS, 640x320).
+/**:
+  ros__parameters:
+    video_device: "/dev/video0"
+    pixel_format: "UYVY"
+    image_size: [2880, 1860]
+    output_encoding: "rgb8"
+
+    fast_pipeline: true          # false = original driver behaviour
+    v4l2_buffer_count: 4
+    drop_stale_frames: true      # always process the newest frame
+
+    publish_raw: false           # full-res raw is rarely consumed; it costs a 16 MB copy/frame on C2
+    color_conversion: "legacy"   # bit-exact with the original driver; "bt601" = OpenCV
+
+    publish_jpeg: true           # -> image_raw/compressed (same format as image_transport)
+    jpeg_quality: 95             # image_transport's default
+    jpeg_source: "rgb"           # "yuv" skips one conversion but decodes with JFIF colours
+    jpeg_subsampling: "420"
+
+    resized_outputs: ["cd", "css"]
+    resized:
+      cd:
+        width: 640
+        height: 360
+        encoding: "rgb8"
+        interpolation: "linear"  # MUST match the model's training preprocessing
+        crop: [0, 0, 0, 0]       # {x, y, w, h}; zeros = full image
+      css:
+        width: 640
+        height: 320
+        encoding: "rgb8"
+        interpolation: "linear"
+        crop: [0, 0, 0, 0]       # e.g. [0, 210, 2880, 1440] to keep 2:1 without stretching

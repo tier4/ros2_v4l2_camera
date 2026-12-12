@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <poll.h>
 
 #include <vector>
 #include <map>
@@ -293,16 +294,7 @@ Image::UniquePtr V4l2CameraDevice::capture()
     return nullptr;
   }
 
-  if (use_v4l2_buffer_timestamps_) {
-    buf_stamp = rclcpp::Time(static_cast<int64_t>(buf.timestamp.tv_sec) * 1e9
-                             + static_cast<int64_t>(buf.timestamp.tv_usec) * 1e3 
-                             + getTimeOffset() - tsc_offset_);
-  
-  }
-  else {
-    buf_stamp = rclcpp::Clock{RCL_SYSTEM_TIME}.now();
-  }
-  buf_stamp = buf_stamp + timestamp_offset_;
+  buf_stamp = bufferStamp(buf);
 
   // Create image object
   auto img = std::make_unique<Image>();
@@ -337,6 +329,98 @@ Image::UniquePtr V4l2CameraDevice::capture()
   }
 
   return img;
+}
+
+rclcpp::Time V4l2CameraDevice::bufferStamp(v4l2_buffer const & buf)
+{
+  rclcpp::Time stamp;
+  if (use_v4l2_buffer_timestamps_) {
+    stamp = rclcpp::Time(static_cast<int64_t>(buf.timestamp.tv_sec) * 1e9
+                         + static_cast<int64_t>(buf.timestamp.tv_usec) * 1e3
+                         + getTimeOffset() - tsc_offset_);
+  } else {
+    stamp = rclcpp::Clock{RCL_SYSTEM_TIME}.now();
+  }
+  return stamp + timestamp_offset_;
+}
+
+bool V4l2CameraDevice::acquireLatest(FrameView & frame, int timeout_ms, bool drop_stale)
+{
+  if (buffers_.empty()) {
+    return false;
+  }
+
+  auto pfd = pollfd{};
+  pfd.fd = fd_;
+  pfd.events = POLLIN;
+  int ret = ::poll(&pfd, 1, timeout_ms);
+  if (ret <= 0) {
+    return false;  // timeout (0) or interrupted / error (-1)
+  }
+
+  auto buf = v4l2_buffer{};
+  buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  buf.memory = V4L2_MEMORY_MMAP;
+  if (-1 == ioctl(fd_, VIDIOC_DQBUF, &buf)) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("v4l2_camera"),
+      "Error dequeueing buffer: %s (%d)", strerror(errno), errno);
+    return false;
+  }
+
+  uint32_t dropped = 0;
+  if (drop_stale) {
+    // Drain everything that is already waiting and keep only the newest frame.
+    // Processing an old frame while a newer one sits in the queue only adds latency.
+    pfd.revents = 0;
+    while (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+      auto newer = v4l2_buffer{};
+      newer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+      newer.memory = V4L2_MEMORY_MMAP;
+      if (-1 == ioctl(fd_, VIDIOC_DQBUF, &newer)) {
+        break;
+      }
+      if (-1 == ioctl(fd_, VIDIOC_QBUF, &buf)) {
+        RCLCPP_ERROR(
+          rclcpp::get_logger("v4l2_camera"),
+          "Error re-queueing stale buffer: %s (%d)", strerror(errno), errno);
+      }
+      buf = newer;
+      ++dropped;
+      pfd.revents = 0;
+    }
+  }
+
+  auto const & buffer = buffers_[buf.index];
+  frame.data = buffer.start;
+  frame.bytes = buf.bytesused ? buf.bytesused : cur_data_format_.imageByteSize;
+  frame.width = cur_data_format_.width;
+  frame.height = cur_data_format_.height;
+  frame.step = cur_data_format_.bytesPerLine;
+  frame.fourcc = cur_data_format_.pixelFormat;
+  frame.stamp = bufferStamp(buf);
+  frame.index = static_cast<int>(buf.index);
+  frame.sequence = buf.sequence;
+  frame.dropped = dropped;
+  return true;
+}
+
+bool V4l2CameraDevice::release(FrameView const & frame)
+{
+  if (frame.index < 0) {
+    return false;
+  }
+  auto buf = v4l2_buffer{};
+  buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  buf.memory = V4L2_MEMORY_MMAP;
+  buf.index = static_cast<unsigned>(frame.index);
+  if (-1 == ioctl(fd_, VIDIOC_QBUF, &buf)) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("v4l2_camera"),
+      "Error re-queueing buffer: %s (%d)", strerror(errno), errno);
+    return false;
+  }
+  return true;
 }
 
 int32_t V4l2CameraDevice::getControlValue(uint32_t id)
@@ -665,8 +749,7 @@ bool V4l2CameraDevice::initMemoryMapping()
 {
   auto req = v4l2_requestbuffers{};
 
-  // Request 4 buffers
-  req.count = 4;
+  req.count = buffer_count_;
   req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   req.memory = V4L2_MEMORY_MMAP;
   ioctl(fd_, VIDIOC_REQBUFS, &req);
