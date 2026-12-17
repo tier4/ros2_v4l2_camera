@@ -84,6 +84,32 @@ void cudaErrorCheck(const cudaError_t e)
     throw std::runtime_error{ss.str()};
   }
 }
+
+// The NPP stream context for a CUDA stream on the current device, for the NPP functions with the _Ctx suffix.
+// CUDA 13 removed the NPP functions without it, and nppSetStream / nppGetStreamContext with them; the _Ctx functions
+// and NppStreamContext are the same from CUDA 10.1 on, so this builds with CUDA 12 and 13 alike.
+inline NppStreamContext makeNppStreamContext(cudaStream_t stream)
+{
+  NppStreamContext ctx{};
+  ctx.hStream = stream;
+  cudaErrorCheck(cudaGetDevice(&ctx.nCudaDeviceId));
+  cudaErrorCheck(cudaDeviceGetAttribute(
+    &ctx.nMultiProcessorCount, cudaDevAttrMultiProcessorCount, ctx.nCudaDeviceId));
+  cudaErrorCheck(cudaDeviceGetAttribute(
+    &ctx.nMaxThreadsPerMultiProcessor, cudaDevAttrMaxThreadsPerMultiProcessor, ctx.nCudaDeviceId));
+  cudaErrorCheck(cudaDeviceGetAttribute(
+    &ctx.nMaxThreadsPerBlock, cudaDevAttrMaxThreadsPerBlock, ctx.nCudaDeviceId));
+  int shared_mem_per_block = 0;
+  cudaErrorCheck(cudaDeviceGetAttribute(
+    &shared_mem_per_block, cudaDevAttrMaxSharedMemoryPerBlock, ctx.nCudaDeviceId));
+  ctx.nSharedMemPerBlock = static_cast<size_t>(shared_mem_per_block);
+  cudaErrorCheck(cudaDeviceGetAttribute(
+    &ctx.nCudaDevAttrComputeCapabilityMajor, cudaDevAttrComputeCapabilityMajor, ctx.nCudaDeviceId));
+  cudaErrorCheck(cudaDeviceGetAttribute(
+    &ctx.nCudaDevAttrComputeCapabilityMinor, cudaDevAttrComputeCapabilityMinor, ctx.nCudaDeviceId));
+  cudaErrorCheck(cudaStreamGetFlags(ctx.hStream, &ctx.nStreamFlags));
+  return ctx;
+}
 #endif
 
 class V4L2Camera : public rclcpp::Node
@@ -145,6 +171,8 @@ private:
   std::allocator<GPUMemoryManager> allocator_;
   std::shared_ptr<GPUMemoryManager> src_dev_;
   std::shared_ptr<GPUMemoryManager> dst_dev_;
+  // NPP's stream context: the default stream, as the copies around the conversion
+  NppStreamContext npp_stream_ctx_{};
 #endif
 
   void createParameters();
