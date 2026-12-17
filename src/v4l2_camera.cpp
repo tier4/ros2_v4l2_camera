@@ -252,6 +252,7 @@ V4L2Camera::V4L2Camera(rclcpp::NodeOptions const & options)
 #ifdef ENABLE_CUDA
   src_dev_ = std::allocate_shared<GPUMemoryManager>(allocator_);
   dst_dev_ = std::allocate_shared<GPUMemoryManager>(allocator_);
+  npp_stream_ctx_ = makeNppStreamContext(0);
 #endif
 
   // Read parameters and set up callback
@@ -898,17 +899,19 @@ sensor_msgs::msg::Image::UniquePtr V4L2Camera::convertOnGpu(sensor_msgs::msg::Im
   NppiSize roi = {static_cast<int>(img.width), static_cast<int>(img.height)};
   NppStatus res;
   if (img.encoding == sensor_msgs::image_encodings::YUV422_YUY2) {
-    res = nppiYUV422ToRGB_8u_C2C3R(src_dev_->dev_ptr,
-                                             src_dev_->step_bytes,
-                                             dst_dev_->dev_ptr,
-                                             dst_dev_->step_bytes,
-                                             roi);
+    res = nppiYUV422ToRGB_8u_C2C3R_Ctx(src_dev_->dev_ptr,
+                                       src_dev_->step_bytes,
+                                       dst_dev_->dev_ptr,
+                                       dst_dev_->step_bytes,
+                                       roi,
+                                       npp_stream_ctx_);
   } else {
-    res = nppiCbYCr422ToRGB_8u_C2C3R(src_dev_->dev_ptr,
-                                     src_dev_->step_bytes,
-                                     dst_dev_->dev_ptr,
-                                     dst_dev_->step_bytes,
-                                     roi);
+    res = nppiCbYCr422ToRGB_8u_C2C3R_Ctx(src_dev_->dev_ptr,
+                                         src_dev_->step_bytes,
+                                         dst_dev_->dev_ptr,
+                                         dst_dev_->step_bytes,
+                                         roi,
+                                         npp_stream_ctx_);
   }
   if (res != NPP_SUCCESS) {
     throw std::runtime_error{"NPPI operation failed"};
