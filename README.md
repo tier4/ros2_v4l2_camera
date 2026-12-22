@@ -90,6 +90,12 @@ publishes images as `sensor_msgs/Image` messages.
     `false` the image timestamps will be the system time when the image
     buffer is read.
 
+    When both `use_sim_time` and `use_v4l2_buffer_timestamps` are true,
+    the producer must supply V4L2 timestamps in ROS simulation time.
+    The driver preserves the capture timestamp for both Image and CameraInfo
+    without applying the host clock conversion, TSC correction or
+    `timestamp_offset`. The timestamp is not sampled from `/clock` at receipt.
+
 * `timestamp_offset` - `int64_t`, default: `0`
 
     Offset to be added to the image timestamp, in nanoseconds. This is
