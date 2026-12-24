@@ -285,6 +285,12 @@ void V4l2CameraDevice::setTSCOffset()
 std::tuple<Image::UniquePtr, bool, std::optional<uint32_t>,
            std::optional<timeval>>
 V4l2CameraDevice::capture() {
+  return capture(false);
+}
+
+std::tuple<Image::UniquePtr, bool, std::optional<uint32_t>,
+           std::optional<timeval>>
+V4l2CameraDevice::capture(bool use_sim_time) {
   auto buf = v4l2_buffer{};
   rclcpp::Time buf_stamp;
 
@@ -300,14 +306,20 @@ V4l2CameraDevice::capture() {
     return {nullptr, true, std::nullopt, std::nullopt};
   }
 
-  if (use_v4l2_buffer_timestamps_) {
-    buf_stamp = rclcpp::Time(static_cast<int64_t>(buf.timestamp.tv_sec) * 1e9
-                             + static_cast<int64_t>(buf.timestamp.tv_usec) * 1e3 
-                             + getTimeOffset() - tsc_offset_);
-  
-  }
-  else {
-    buf_stamp = rclcpp::Clock{RCL_SYSTEM_TIME}.now();
+  if (use_v4l2_buffer_timestamps_ && use_sim_time) {
+    // The producer already stamped the frame in simulation time.
+    const int64_t stamp_ns =
+      static_cast<int64_t>(buf.timestamp.tv_sec) * 1000000000LL +
+      static_cast<int64_t>(buf.timestamp.tv_usec) * 1000LL;
+    buf_stamp = rclcpp::Time(stamp_ns, RCL_ROS_TIME);
+  } else {
+    if (use_v4l2_buffer_timestamps_) {
+      buf_stamp = rclcpp::Time(static_cast<int64_t>(buf.timestamp.tv_sec) * 1e9
+                               + static_cast<int64_t>(buf.timestamp.tv_usec) * 1e3
+                               + getTimeOffset() - tsc_offset_);
+    } else {
+      buf_stamp = rclcpp::Clock{RCL_SYSTEM_TIME}.now();
+    }
   }
   buf_stamp = buf_stamp + timestamp_offset_;
 

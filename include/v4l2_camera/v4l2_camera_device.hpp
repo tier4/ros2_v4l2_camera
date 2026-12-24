@@ -99,6 +99,11 @@ public:
              std::optional<timeval>>
   capture();
 
+  /// With simulation time, V4L2 buffer timestamps are already in the ROS time domain.
+  std::tuple<sensor_msgs::msg::Image::UniquePtr, bool, std::optional<uint32_t>,
+             std::optional<timeval>>
+  capture(bool use_sim_time);
+
 private:
   /// Image buffer
   struct Buffer

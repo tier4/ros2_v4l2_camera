@@ -349,9 +349,11 @@ V4L2Camera::V4L2Camera(rclcpp::NodeOptions const & options)
       while (rclcpp::ok() && !canceled_.load()) {
         RCLCPP_DEBUG(get_logger(), "Capture...");
         sensor_msgs::msg::Image::UniquePtr img;
+        const bool use_sim_time = get_parameter("use_sim_time").as_bool();
         {
           std::lock_guard<std::mutex> lock(lock_);
-          std::tie(img, is_v4l2_buffer_flag_error_detected, sequence, raw_timestamp) = camera_->capture();
+          std::tie(img, is_v4l2_buffer_flag_error_detected, sequence, raw_timestamp) =
+            camera_->capture(use_sim_time);
           is_frame_updated = true;
         }
         if (img == nullptr) {
