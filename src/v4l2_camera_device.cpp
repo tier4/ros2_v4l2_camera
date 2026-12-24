@@ -320,8 +320,8 @@ V4l2CameraDevice::capture(bool use_sim_time) {
     } else {
       buf_stamp = rclcpp::Clock{RCL_SYSTEM_TIME}.now();
     }
-    buf_stamp = buf_stamp + timestamp_offset_;
   }
+  buf_stamp = buf_stamp + timestamp_offset_;
 
   // Create image object
   auto img = std::make_unique<Image>();
